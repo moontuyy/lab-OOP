@@ -21,7 +21,7 @@ from warehouse import Warehouse
 
 
 def run_targeted_checks() -> None:
-    print("\n=== 6. Целевые проверки инвариантов (снимки, идемпотентность, смена стратегии) ===")
+    print("\n=== 6. Целевые проверки инвариантов и контрактов ===")
     manager = OrderManager()
 
     # Проверка 1: Снимок цены и массы строки заказа при изменении товара в каталоге
@@ -29,18 +29,15 @@ def run_targeted_checks() -> None:
     ord_snap = manager.create_order(client_id="test_client_1", region="Москва")
     ord_snap.add_item(test_milk, 2)
 
-    item_before = ord_snap.items[0]
-    assert item_before.total_price.kopecks == 20_000
-    assert item_before.total_weight.grams == 2000
+    assert ord_snap.items[0].total_price.kopecks == 20_000
+    assert ord_snap.items[0].total_weight.grams == 2000
 
-    # Меняем цену и вес в каталоге уже после добавления товара в заказ
     test_milk.price = Price(15_000)
     test_milk.weight = Weight(1500)
 
-    item_after = ord_snap.items[0]
-    assert item_after.total_price.kopecks == 20_000, "Цена строки не должна зависеть от изменения каталога"
-    assert item_after.total_weight.grams == 2000, "Масса строки не должна зависеть от изменения каталога"
-    print("  [OK] Проверка 1: снимок цены (200.00 руб.) и массы (2000 г) в строке заказа неизменен.")
+    assert ord_snap.items[0].total_price.kopecks == 20_000
+    assert ord_snap.items[0].total_weight.grams == 2000
+    print("  [OK] Проверка 1: снимок цены и массы обычной строки заказа неизменен.")
 
     # Проверка 2: Идемпотентность акций и подарков при многократном calculate_total()
     gift_bread = BreadFactory().create_product("Тест-хлеб", 5_000, 10, 400)
@@ -49,29 +46,56 @@ def run_targeted_checks() -> None:
 
     items_first = ord_idem.items
     total_first = ord_idem.calculate_total()
-
-    # Повторный пересчёт
     items_second = ord_idem.items
     total_second = ord_idem.calculate_total()
 
-    assert items_first == items_second, "Состав заказа (включая подарок) не должен дублироваться"
-    assert total_first.kopecks == total_second.kopecks, "Итоговая сумма не должна меняться при пересчёте"
-    print(f"  [OK] Проверка 2: идемпотентность подтверждена (позиций: {len(items_second)}, сумма: {total_second}).")
+    assert items_first == items_second
+    assert total_first.kopecks == total_second.kopecks
+    print("  [OK] Проверка 2: идемпотентность акций и подарков при повторном расчёте.")
 
     # Проверка 3: Смена стратегии в DeliveryProxy на том же заказе не возвращает старый кеш
     ord_proxy = manager.create_order(client_id="test_client_3", region="Москва")
-    ord_proxy.add_item(test_milk, 1)  # вес 1500 г (подходит и для Курьера, и для Почты)
+    ord_proxy.add_item(test_milk, 1)  # 1500 г
 
     proxy = DeliveryProxy(CourierDelivery())
     courier_cost = proxy.get_cost(ord_proxy)
-    assert courier_cost.kopecks == 50_000, "Ожидалась стоимость курьера 500.00 руб."
+    assert courier_cost.kopecks == 50_000
 
-    # Меняем стратегию на Почту при том же самом заказе
     proxy.set_strategy(PostDelivery())
     post_cost = proxy.get_cost(ord_proxy)
-    assert post_cost.kopecks == 20_000, "После смены стратегии должна вернуться цена Почты (200.00 руб.), а не кеш Курьера"
-    print(f"  [OK] Проверка 3: смена стратегии в DeliveryProxy корректно обновила цену ({courier_cost} -> {post_cost}).")
+    assert post_cost.kopecks == 20_000
+    print("  [OK] Проверка 3: смена стратегии в DeliveryProxy корректно пересчитала цену.")
 
+    # Проверка 4: Снимок массы подарка в Order.items и total_weight
+    gift_item = next(item for item in ord_idem.items if item.is_gift)
+    assert gift_item.total_weight.grams == 400
+    assert ord_idem.total_weight.grams == 1500 + 400
+
+    gift_bread.weight = Weight(999)  # меняем вес подарочного товара в каталоге
+    gift_item_after = next(item for item in ord_idem.items if item.is_gift)
+    assert gift_item_after.total_weight.grams == 400
+    assert ord_idem.total_weight.grams == 1500 + 400
+    print("  [OK] Проверка 4: снимок массы подарка (400 г) не изменился после правки каталога.")
+
+    # Проверка 5: Блокировка смены региона на неподдерживаемый после назначения CourierDelivery
+    ord_reg = manager.create_order(client_id="test_client_4", region="Москва")
+    ord_reg.add_item(test_milk, 1)
+    ord_reg << CourierDelivery()
+
+    try:
+        ord_reg.region = "Владивосток"
+        assert False, "Ожидалось исключение ValueError при смене региона на неподдерживаемый"
+    except ValueError:
+        assert ord_reg.region == "Москва"
+    print("  [OK] Проверка 5: смена региона на неподдерживаемый для курьера заблокирована.")
+
+    # Проверка 6: Единый контракт возвращаемых значений (мутаторы -> self, смена статуса -> None)
+    ord_contract = manager.create_order(client_id="test_client_5", region="Москва")
+    res_add = ord_contract + (test_milk, 1)
+    assert res_add is ord_contract
+    res_pay = ord_contract.pay()
+    assert res_pay is None
+    print("  [OK] Проверка 6: контракт возвращаемых значений (self для цепочек, None для переходов) соблюдён.")
 
 def run_lab2_demo() -> None:
     print("=== 1. Совместимость со складом из Лабораторной работы №1 ===")
