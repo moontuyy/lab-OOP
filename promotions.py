@@ -11,7 +11,8 @@ class CalculationDraft:
     delivery_kopecks: int
     cashback_kopecks: int = 0
     free_delivery: bool = False
-    gift_items: list[tuple[Product, int]] = field(default_factory=list)
+    # Храним (товар, количество, зафиксированный_вес_единицы_в_граммах)
+    gift_items: list[tuple[Product, int, int]] = field(default_factory=list)
 
 class DiscountStrategy(ABC):
     @property
@@ -85,13 +86,14 @@ class FreeDeliveryPromotion(DiscountStrategy):
         draft.delivery_kopecks = 0
 
 class GiftPromotion(DiscountStrategy):
-    """4. Добавление бесплатного подарка в заказ (без дублирования при пересчёте)."""
+    """4. Добавление бесплатного подарка со снимком массы на момент создания акции."""
 
     def __init__(self, gift_product: Product, quantity: int = 1) -> None:
         if quantity <= 0:
             raise ValueError("Количество подарочного товара должно быть больше 0")
         self._gift_product = gift_product
         self._quantity = quantity
+        self._snapshot_unit_weight_grams = gift_product.weight.grams
 
     @property
     def priority(self) -> int:
@@ -102,4 +104,6 @@ class GiftPromotion(DiscountStrategy):
         return f"Подарок: {self._gift_product.name} ({self._quantity} шт.)"
 
     def apply(self, draft: CalculationDraft) -> None:
-        draft.gift_items.append((self._gift_product, self._quantity))
+        draft.gift_items.append(
+            (self._gift_product, self._quantity, self._snapshot_unit_weight_grams)
+        )
