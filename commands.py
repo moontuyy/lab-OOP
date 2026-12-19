@@ -1,7 +1,10 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from facade import ShopFacade
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from facade import ShopFacade
 
 
 class Command(ABC):
@@ -114,7 +117,6 @@ class CancelOrderCommand(Command):
 
 @dataclass
 class ShowInfoCommand(Command):
-    """Параметризованная команда информационных запросов (товары, заказы, статистика, справка)."""
     target: str
     warehouse_key: str = "main"
 
@@ -128,3 +130,20 @@ class ShowInfoCommand(Command):
         if self.target == "help":
             return facade.show_help()
         raise ValueError(f"Неизвестный раздел просмотра: {self.target}")
+
+
+@dataclass
+class SetLoggerCommand(Command):
+    logger_type: str
+    filepath: str | None = None
+
+    def execute(self, facade: ShopFacade) -> str:
+        return facade.set_logger(self.logger_type, self.filepath)
+
+
+@dataclass
+class SetFormatCommand(Command):
+    fmt_type: str
+
+    def execute(self, facade: ShopFacade) -> str:
+        return facade.set_format(self.fmt_type)
