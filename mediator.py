@@ -16,6 +16,7 @@ from factories import (
     SmartphoneFactory,
     TShirtFactory,
 )
+from logger import ILogger, LogEvent, NullLogger
 from observer import CustomerNotificationObserver
 from orders import Order, OrderManager, OrderStatus
 from products import Product
@@ -30,17 +31,13 @@ from warehouse import Warehouse
 
 
 class ShopMediator:
-    """
-    Посредник: связывает склады, фабрики товаров, менеджер заказов,
-    стратегии доставки и акции без прямых жёстких зависимостей между ними.
-    """
-
     def __init__(
         self,
         main_warehouse: Warehouse,
         secondary_warehouse: Warehouse | None = None,
         order_manager: OrderManager | None = None,
         notifier: CustomerNotificationObserver | None = None,
+        logger: ILogger | None = None,
     ) -> None:
         self.warehouses: dict[str, Warehouse] = {"main": main_warehouse}
         if secondary_warehouse is not None:
@@ -48,8 +45,8 @@ class ShopMediator:
 
         self.order_manager = order_manager or OrderManager()
         self.notifier = notifier or CustomerNotificationObserver()
+        self.logger: ILogger = logger or NullLogger()
 
-        # Реестр существующих фабрик из ЛР №1
         self._factories: dict[str, ProductFactory] = {
             "smartphone": SmartphoneFactory(),
             "laptop": LaptopFactory(),
@@ -59,19 +56,14 @@ class ShopMediator:
             "bread": BreadFactory(),
         }
 
-        # Реестр существующих стратегий доставки из ЛР №2
         self._delivery_strategies: dict[str, DeliveryStrategy] = {
             "courier": CourierDelivery(),
             "pickup": PickupDelivery(),
             "post": PostDelivery(),
         }
 
-        # Единый прокси доставки из ЛР №2 для кеширования и проверок
         self.delivery_proxy = DeliveryProxy(CourierDelivery())
-
-        # Резервы по заказам: order_id -> {product_id: reserved_qty}
         self._reserved_by_order: dict[str, dict[str, int]] = {}
-        # Отметка о фактическом списании физического остатка при отправке
         self._shipped_orders: set[str] = set()
 
     @property
@@ -102,11 +94,28 @@ class ShopMediator:
         wh = self.get_warehouse(warehouse_key)
         product = factory.create_product(name, price_kopecks, quantity, weight_grams)
         wh.add_product(product)
+
+        self.logger.log(
+            LogEvent(
+                "INFO",
+                "WAREHOUSE",
+                f"Product {product.name} ({product.id}) added to {wh.name}, stock={product.quantity.value}",
+            )
+        )
         return product
 
     def update_product_price(self, product_id: str, new_price_kopecks: int) -> Product:
         product = self._find_product_required(product_id)
+        old_price = product.price
         product.price = Price(new_price_kopecks)
+
+        self.logger.log(
+            LogEvent(
+                "INFO",
+                "PRICE",
+                f"{product.name} ({product.id}): {old_price} -> {product.price}",
+            )
+        )
         return product
 
     def update_product_stock(self, product_id: str, delta: int) -> Product:
@@ -119,6 +128,14 @@ class ShopMediator:
                     f"в активных заказах зарезервировано {active_reserved} шт."
                 )
         product.quantity.change(delta)
+
+        self.logger.log(
+            LogEvent(
+                "INFO",
+                "WAREHOUSE",
+                f"Stock updated for {product.name} ({product.id}): delta={delta}, stock={product.quantity.value}",
+            )
+        )
         return product
 
     def transfer_product(
@@ -139,6 +156,13 @@ class ShopMediator:
                 )
 
         source_wh.transfer_product(target_wh, product_id, quantity)
+        self.logger.log(
+            LogEvent(
+                "INFO",
+                "WAREHOUSE",
+                f"Transferred {quantity} units of {product_id} from '{source_key}' to '{target_key}'",
+            )
+        )
 
     def remove_product(self, product_id: str, warehouse_key: str = "main") -> Product:
         if warehouse_key == "main" and self._get_total_reserved_for_product(product_id) > 0:
@@ -146,9 +170,18 @@ class ShopMediator:
                 f"Нельзя удалить товар {product_id}: он присутствует в активных заказах"
             )
         wh = self.get_warehouse(warehouse_key)
-        return wh.remove_product(product_id)
+        removed = wh.remove_product(product_id)
 
-    # --- Координация заказов, резервов, оплаты, доставки и отмены ---
+        self.logger.log(
+            LogEvent(
+                "INFO",
+                "WAREHOUSE",
+                f"Product {removed.name} ({removed.id}) removed from '{warehouse_key}'",
+            )
+        )
+        return removed
+
+    # --- Координация заказов ---
 
     def create_order(
         self,
@@ -161,7 +194,6 @@ class ShopMediator:
         if not items_spec:
             raise ValueError("Нельзя создать пустой заказ")
 
-        # 1. Предварительная атомарная проверка всех позиций до мутации состояния
         aggregated_qty: dict[str, int] = {}
         for product_id, qty in items_spec:
             if qty <= 0:
@@ -179,7 +211,6 @@ class ShopMediator:
                 )
             resolved_products[product_id] = product
 
-        # 2. Создаём заказ через OrderManager и наполняем позициями
         order = self.order_manager.create_order(client_id=client_id, region=region)
         order.attach(self.notifier)
 
@@ -187,44 +218,47 @@ class ShopMediator:
             for product_id, qty in items_spec:
                 order.add_item(resolved_products[product_id], qty)
 
-            # 3. Применяем акции (если переданы)
             for promo_kind, promo_arg in promo_specs or []:
                 discount = self._build_promotion(promo_kind, promo_arg)
                 order.apply_discount(discount)
 
-            # 4. Назначаем доставку через DeliveryProxy (если передана)
             if delivery_type is not None:
                 self._assign_delivery(order, delivery_type)
 
-            # 5. Резервируем товары (без уменьшения физического остатка до отправки)
             self._reserved_by_order[order.order_id] = dict(aggregated_qty)
+            self.logger.log(
+                LogEvent(
+                    "INFO",
+                    "ORDER",
+                    f"Order #{order.order_id} created, status {order.status.value.upper()}",
+                )
+            )
             return order
         except Exception:
-            # Откат при ошибке настройки доставки или акций: удаляем созданный заказ и возвращаем счётчик
             self.order_manager._orders.pop(order.order_id, None)
             self.order_manager._order_counter -= 1
             raise
 
     def pay_order(self, order_id: str) -> tuple[Order, bool]:
-        """Возвращает (заказ, был_ли_проведён_новый_платёж)."""
         order = self._find_order_required(order_id)
         if order.status == OrderStatus.PAID:
             return order, False
         order.pay()
+        self.logger.log(
+            LogEvent("INFO", "ORDER", f"Order #{order.order_id} status changed to PAID")
+        )
         return order, True
 
     def ship_order(self, order_id: str) -> Order:
         order = self._find_order_required(order_id)
         if order.status != OrderStatus.PAID:
             raise ValueError(
-                f"Нельзя отправить заказ {order_id} в статусе '{order.status.value}' (требуется 'paid')"
+                f"Order #{order_id} cannot be shipped: payment not confirmed (status: '{order.status.value}')"
             )
 
-        # Проверяем актуальную доступность доставки через DeliveryProxy перед сменой статуса
         if order._delivery is not None:
             order._delivery.get_cost(order)
 
-        # Списываем зарезервированные товары из физического остатка на складе
         reserved = self._reserved_by_order.get(order_id, {})
         for product_id, qty in reserved.items():
             product = self._find_product_required(product_id, "main")
@@ -238,13 +272,13 @@ class ShopMediator:
         self._reserved_by_order.pop(order_id, None)
         self._shipped_orders.add(order_id)
         order.ship()
+
+        self.logger.log(
+            LogEvent("INFO", "ORDER", f"Order #{order.order_id} shipped")
+        )
         return order
 
     def cancel_order(self, order_id: str) -> tuple[Order, bool]:
-        """
-        Отменяет заказ до отправки и однократно освобождает резерв.
-        Возвращает (заказ, была_ли_выполнена_новая_отмена).
-        """
         order = self._find_order_required(order_id)
         if order.status == OrderStatus.CANCELLED:
             return order, False
@@ -254,8 +288,10 @@ class ShopMediator:
             )
 
         order.cancel()
-        # Освобождаем резерв ровно один раз (физический остаток ещё не списывался)
         self._reserved_by_order.pop(order_id, None)
+        self.logger.log(
+            LogEvent("INFO", "ORDER", f"Order #{order.order_id} cancelled by user")
+        )
         return order, True
 
     # --- Вспомогательные методы ---
