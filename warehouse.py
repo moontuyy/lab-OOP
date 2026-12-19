@@ -1,73 +1,65 @@
+from __future__ import annotations
+from typing import Iterator
+from products import Product
+
+
 class Warehouse:
-    def __init__(self, name, capacity):
+    def __init__(self, name: str, capacity: int) -> None:
         if capacity <= 0:
-            raise ValueError("Вместимость склада должна быть больше нуля!")
+            raise ValueError("Вместимость склада должна быть больше 0")
         self.name = name
         self.capacity = capacity
-        self.items = {}  # Словарь: ключ = ID товара, значение = сам товар
+        self._products: dict[str, Product] = {}
 
-    # Сколько сейчас позиций на складе
-    def __len__(self):
-        return len(self.items)
+    def __len__(self) -> int:
+        return len(self._products)
 
-    # Добавить товар
-    def add_product(self, product):
-        if product.id in self.items:
-            raise ValueError(f"Товар {product.id} уже есть на складе!")
-        if len(self.items) >= self.capacity:
-            raise OverflowError(f"Склад '{self.name}' переполнен!")
-        self.items[product.id] = product
+    def __iter__(self) -> Iterator[Product]:
+        return iter(list(self._products.values()))
 
-    # Удалить товар
-    def remove_product(self, product_id):
-        if product_id not in self.items:
-            raise KeyError(f"Товар {product_id} не найден!")
-        return self.items.pop(product_id)
+    def add_product(self, product: Product) -> None:
+        if product.id in self._products:
+            raise ValueError(f"Товар с ID '{product.id}' уже есть на складе '{self.name}'")
+        if len(self._products) >= self.capacity:
+            raise OverflowError(f"Склад '{self.name}' заполнен (максимум {self.capacity} позиций)")
+        self._products[product.id] = product
 
-    # Найти товар по ID
-    def find_by_id(self, product_id):
-        return self.items.get(product_id)
+    def find_by_id(self, product_id: str) -> Product | None:
+        return self._products.get(product_id)
 
-    # Перенести часть товара на другой склад
-    def transfer_product(self, target_warehouse, product_id, amount):
-        if amount <= 0:
-            raise ValueError("Количество для переноса должно быть больше нуля!")
+    def remove_product(self, product_id: str) -> Product:
+        if product_id not in self._products:
+            raise KeyError(f"Товар '{product_id}' не найден на складе '{self.name}'")
+        return self._products.pop(product_id)
 
+    def transfer_product(self, target: Warehouse, product_id: str, quantity: int) -> None:
+        if quantity <= 0:
+            raise ValueError("Количество для переноса должно быть больше 0")
         source_product = self.find_by_id(product_id)
         if source_product is None:
-            raise KeyError("Такого товара нет на исходном складе!")
+            raise KeyError(f"Товар '{product_id}' не найден на складе '{self.name}'")
+        if source_product.quantity.value < quantity:
+            raise ValueError(
+                f"Недостаточно товара '{source_product.name}' для переноса "
+                f"(доступно: {source_product.quantity.value}, запрошено: {quantity})"
+            )
 
-        if source_product.quantity.value < amount:
-            raise ValueError("Не хватает товара для переноса!")
-
-        target_product = target_warehouse.find_by_id(product_id)
-
-        # Проверяем, влезет ли товар на новый склад ДО того, как что-то менять
-        if target_product is None and len(target_warehouse) >= target_warehouse.capacity:
-            raise OverflowError("Целевой склад переполнен! Перенос отменён.")
-
-        # Если такой товар уже есть на новом складе — просто прибавляем количество
-        if target_product is not None:
-            target_product.quantity.change(amount)
-        # Если нет — копируем товар и ставим нужное количество
+        target_product = target.find_by_id(product_id)
+        if target_product is None:
+            if len(target) >= target.capacity:
+                raise OverflowError(f"Целевой склад '{target.name}' переполнен")
+            cloned = source_product.clone()
+            cloned.quantity.value = quantity
+            target.add_product(cloned)
         else:
-            new_item = source_product.clone()
-            new_item.quantity.value = amount
-            target_warehouse.add_product(new_item)
+            target_product.quantity.change(quantity)
 
-        # Списываем со старого склада. Если стало 0 — убираем позицию совсем
-        source_product.quantity.change(-amount)
+        source_product.quantity.change(-quantity)
         if source_product.quantity.value == 0:
             self.remove_product(product_id)
 
-    # Полная независимая копия склада
-    def clone(self, new_name):
-        copied_wh = Warehouse(new_name, self.capacity)
-        for product in self.items.values():
-            copied_wh.add_product(product.clone())
-        return copied_wh
-
-    # Итератор: позволяет делать "for item in warehouse:"
-    def __iter__(self):
-        for product in list(self.items.values()):
-            yield product
+    def clone(self, new_name: str) -> Warehouse:
+        copied = Warehouse(new_name, self.capacity)
+        for product in self._products.values():
+            copied.add_product(product.clone())
+        return copied
