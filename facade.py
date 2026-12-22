@@ -1,6 +1,7 @@
 from __future__ import annotations
 from logger import LogEvent, LoggingProxy
 from mediator import ShopMediator
+from serialization import ShopLoader, ShopSaver
 
 
 class ShopFacade:
@@ -17,6 +18,23 @@ class ShopFacade:
     def set_format(self, fmt_type: str) -> str:
         self._logger.set_formatter_from_string(fmt_type)
         return ""
+
+    # --- Сериализация состояния магазина (Memento) ---
+
+    def save_shop(self, filename: str) -> str:
+        ShopSaver.save(self._mediator, filename)
+        self._logger.log(
+            LogEvent("INFO", "SAVE", f"Состояние магазина сохранено в файл '{filename}'")
+        )
+        return f"Состояние магазина успешно сохранено в '{filename}'."
+
+    def load_shop(self, filename: str) -> str:
+        memento = ShopLoader.load(filename)
+        self._mediator.restore(memento)
+        self._logger.log(
+            LogEvent("INFO", "LOAD", f"Состояние магазина восстановлено из файла '{filename}'")
+        )
+        return f"Состояние магазина успешно загружено из '{filename}'."
 
     # --- Операции с товарами и складами ---
 
@@ -93,7 +111,6 @@ class ShopFacade:
             LogEvent("INFO", "USER", f"show warehouse {warehouse_key}")
         )
         wh = self._mediator.get_warehouse(warehouse_key)
-        # Используем строковое представление склада (__str__) в логах и выводе
         self._logger.log(LogEvent("INFO", "WAREHOUSE", f"Stock snapshot: {wh}"))
 
         lines = [f"=== Склад '{wh.name}' [{warehouse_key}] ({len(wh)}/{wh.capacity}) ==="]
@@ -179,6 +196,8 @@ class ShopFacade:
             "=== Доступные команды ===\n"
             "  set_logger <console|null> | set_logger file <filepath>\n"
             "  set_format <text|json|csv>\n"
+            "  save <filename>\n"
+            "  load <filename>\n"
             "  add product <type> \"<name>\" <price_rub> <qty> <weight_g> [warehouse]\n"
             "  set price <productId> <new_price_rub>\n"
             "  change stock <productId> <delta>\n"
