@@ -147,3 +147,19 @@ class SetFormatCommand(Command):
 
     def execute(self, facade: ShopFacade) -> str:
         return facade.set_format(self.fmt_type)
+
+
+@dataclass
+class SaveShopCommand(Command):
+    filename: str
+
+    def execute(self, facade: ShopFacade) -> str:
+        return facade.save_shop(self.filename)
+
+
+@dataclass
+class LoadShopCommand(Command):
+    filename: str
+
+    def execute(self, facade: ShopFacade) -> str:
+        return facade.load_shop(self.filename)
