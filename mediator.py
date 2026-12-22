@@ -1,5 +1,7 @@
 from __future__ import annotations
-from attributes import Price
+from datetime import datetime
+from typing import Callable
+from attributes import Price, Quantity, Weight
 from delivery import (
     CourierDelivery,
     DeliveryProxy,
@@ -17,9 +19,18 @@ from factories import (
     TShirtFactory,
 )
 from logger import ILogger, LogEvent, NullLogger
+from memento import (
+    DiscountData,
+    OrderData,
+    OrderItemData,
+    ProductData,
+    ShopMemento,
+    ShopSettingsData,
+    WarehouseStockData,
+)
 from observer import CustomerNotificationObserver
-from orders import Order, OrderManager, OrderStatus
-from products import Product
+from orders import Order, OrderItem, OrderManager, OrderStatus
+from products import Bread, Jacket, Laptop, Milk, Product, Smartphone, TShirt
 from promotions import (
     CashbackPromotion,
     DiscountStrategy,
@@ -65,6 +76,7 @@ class ShopMediator:
         self.delivery_proxy = DeliveryProxy(CourierDelivery())
         self._reserved_by_order: dict[str, dict[str, int]] = {}
         self._shipped_orders: set[str] = set()
+        self._state_observers: list[Callable[[], None]] = []
 
     @property
     def main_warehouse(self) -> Warehouse:
@@ -74,6 +86,16 @@ class ShopMediator:
         if key not in self.warehouses:
             raise KeyError(f"Склад '{key}' не найден. Доступные: {', '.join(self.warehouses)}")
         return self.warehouses[key]
+
+    # --- Подписчики на восстановление состояния ---
+
+    def subscribe_state(self, callback: Callable[[], None]) -> None:
+        if callback not in self._state_observers:
+            self._state_observers.append(callback)
+
+    def notify_observers(self) -> None:
+        for callback in self._state_observers:
+            callback()
 
     # --- Управление товарами и складом ---
 
@@ -293,6 +315,249 @@ class ShopMediator:
             LogEvent("INFO", "ORDER", f"Order #{order.order_id} cancelled by user")
         )
         return order, True
+
+    # --- Паттерн «Снимок» (Memento) ---
+
+    @staticmethod
+    def _detect_product_kind(product: Product) -> str:
+        mapping = {
+            Smartphone: "smartphone",
+            Laptop: "laptop",
+            TShirt: "tshirt",
+            Jacket: "jacket",
+            Milk: "milk",
+            Bread: "bread",
+        }
+        return mapping.get(type(product), "smartphone")
+
+    @staticmethod
+    def _detect_delivery_key(delivery: DeliveryStrategy | None) -> str | None:
+        if delivery is None:
+            return None
+        name_map = {"Курьер": "courier", "Самовывоз": "pickup", "Почта": "post"}
+        return name_map.get(delivery.name)
+
+    @staticmethod
+    def _serialize_discount(discount: DiscountStrategy) -> dict[str, object]:
+        if isinstance(discount, PercentageDiscount):
+            return {"type": "discount", "percent": discount._percent}
+        if isinstance(discount, CashbackPromotion):
+            return {"type": "cashback", "percent": discount._percent}
+        if isinstance(discount, FreeDeliveryPromotion):
+            return {"type": "freedelivery"}
+        if isinstance(discount, GiftPromotion):
+            return {
+                "type": "gift",
+                "gift_product_id": discount._gift_product.id,
+                "gift_quantity": discount._quantity,
+                "snapshot_weight": discount._snapshot_unit_weight_grams,
+            }
+        raise ValueError(f"Неподдерживаемый тип акции для сериализации: {type(discount)}")
+
+    def create_memento(self) -> ShopMemento:
+        products_map: dict[str, ProductData] = {}
+        warehouse_stock: list[WarehouseStockData] = []
+
+        for wh_key, wh in self.warehouses.items():
+            for product in wh:
+                if product.id not in products_map:
+                    products_map[product.id] = ProductData(
+                        id=product.id,
+                        kind=self._detect_product_kind(product),
+                        name=product.name,
+                        category=product.category,
+                        price_kopecks=product.price.kopecks,
+                        weight_grams=product.weight.grams,
+                    )
+                warehouse_stock.append(
+                    WarehouseStockData(
+                        warehouse_key=wh_key,
+                        warehouse_name=wh.name,
+                        warehouse_capacity=wh.capacity,
+                        product_id=product.id,
+                        quantity=product.quantity.value,
+                    )
+                )
+
+        orders_data: list[OrderData] = []
+        active_discounts: list[DiscountData] = []
+
+        for order in self.order_manager._orders.values():
+            items_dto = [
+                OrderItemData(
+                    product_id=item.product_id,
+                    product_name=item.product_name,
+                    quantity=item.quantity.value,
+                    price_at_order_kopecks=item.unit_price.kopecks,
+                    weight_at_order_grams=item.unit_weight.grams,
+                    is_gift=item.is_gift,
+                )
+                for item in order._items
+            ]
+            discounts_raw = [self._serialize_discount(d) for d in order._discounts]
+            for d_raw in discounts_raw:
+                active_discounts.append(
+                    DiscountData(
+                        type=str(d_raw["type"]),
+                        percent=int(d_raw.get("percent", 0)) if d_raw["type"] == "discount" else 0,
+                        cashback_rate=int(d_raw.get("percent", 0)) if d_raw["type"] == "cashback" else 0,
+                        is_active=(order.status in OrderManager.ACTIVE_STATUSES),
+                        valid_until="2099-12-31",
+                        gift_product_id=str(d_raw["gift_product_id"]) if "gift_product_id" in d_raw else None,
+                        gift_quantity=int(d_raw.get("gift_quantity", 1)),
+                    )
+                )
+
+            orders_data.append(
+                OrderData(
+                    id=order.order_id,
+                    customer=order.client_id,
+                    region=order.region,
+                    items=items_dto,
+                    status=order.status.value,
+                    delivery_type=self._detect_delivery_key(order._delivery),
+                    applied_discounts=discounts_raw,
+                    created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    was_paid=order.was_paid,
+                    paid_amount_kopecks=order.paid_amount.kopecks if order.paid_amount else None,
+                    earned_cashback_kopecks=order.earned_cashback.kopecks,
+                )
+            )
+
+        settings = ShopSettingsData(
+            max_active_orders=self.order_manager._max_active_per_client,
+            warehouse_load_limit=self.main_warehouse.capacity,
+            default_delivery_type="courier",
+            region="Москва",
+            vat_rate=20.0,
+            next_product_id=ProductFactory.next_id,
+            order_counter=self.order_manager._order_counter,
+            gross_revenue_kopecks=self.order_manager._gross_revenue_kopecks,
+            refunds_kopecks=self.order_manager._refunds_kopecks,
+            unique_clients=sorted(self.order_manager._unique_clients),
+            client_bonuses_kopecks=dict(self.order_manager._client_bonuses_kopecks),
+            reserved_by_order={k: dict(v) for k, v in self._reserved_by_order.items()},
+            shipped_orders=sorted(self._shipped_orders),
+        )
+
+        return ShopMemento(
+            products_data=list(products_map.values()),
+            warehouse_stock=warehouse_stock,
+            orders_data=orders_data,
+            active_discounts=active_discounts,
+            shop_settings=settings,
+        )
+
+    def restore(self, memento: ShopMemento) -> None:
+        products_catalog: dict[str, ProductData] = {
+            p.id: p for p in memento.products_data
+        }
+        new_warehouses: dict[str, Warehouse] = {}
+        for key, existing_wh in self.warehouses.items():
+            new_warehouses[key] = Warehouse(existing_wh.name, existing_wh.capacity)
+
+        for stock_entry in memento.warehouse_stock:
+            if stock_entry.warehouse_key not in new_warehouses:
+                new_warehouses[stock_entry.warehouse_key] = Warehouse(
+                    stock_entry.warehouse_name, stock_entry.warehouse_capacity
+                )
+            p_dto = products_catalog.get(stock_entry.product_id)
+            if p_dto is None:
+                raise ValueError(f"В снимке отсутствует описание товара '{stock_entry.product_id}'")
+
+            factory = self._factories.get(p_dto.kind.lower())
+            if factory is None:
+                raise ValueError(f"Неизвестный тип товара '{p_dto.kind}' в снимке")
+
+            product = factory.create_product(
+                name=p_dto.name,
+                price_kopecks=p_dto.price_kopecks,
+                quantity=stock_entry.quantity,
+                weight_grams=p_dto.weight_grams,
+            )
+            product.id = p_dto.id
+            product.category = p_dto.category
+            new_warehouses[stock_entry.warehouse_key].add_product(product)
+
+        settings = memento.shop_settings
+        new_order_manager = OrderManager(max_active_per_client=settings.max_active_orders)
+        new_order_manager._order_counter = settings.order_counter
+        new_order_manager._gross_revenue_kopecks = settings.gross_revenue_kopecks
+        new_order_manager._refunds_kopecks = settings.refunds_kopecks
+        new_order_manager._unique_clients = set(settings.unique_clients)
+        new_order_manager._client_bonuses_kopecks = dict(settings.client_bonuses_kopecks)
+
+        for o_dto in memento.orders_data:
+            order = Order(order_id=o_dto.id, client_id=o_dto.customer, region=o_dto.region)
+            order.attach(new_order_manager)
+            order.attach(self.notifier)
+
+            for item_dto in o_dto.items:
+                dummy_product = Product(
+                    product_id=item_dto.product_id,
+                    name=item_dto.product_name,
+                    price=Price(item_dto.price_at_order_kopecks),
+                    quantity=Quantity(item_dto.quantity),
+                    weight=Weight(item_dto.weight_at_order_grams),
+                )
+                order._items.append(
+                    OrderItem(
+                        product=dummy_product,
+                        quantity=item_dto.quantity,
+                        unit_price=Price(item_dto.price_at_order_kopecks),
+                        unit_weight=Weight(item_dto.weight_at_order_grams),
+                        is_gift=item_dto.is_gift,
+                    )
+                )
+
+            for d_raw in o_dto.applied_discounts:
+                d_type = d_raw["type"]
+                if d_type == "discount":
+                    order._discounts.append(PercentageDiscount(int(d_raw["percent"])))
+                elif d_type == "cashback":
+                    order._discounts.append(CashbackPromotion(int(d_raw["percent"])))
+                elif d_type == "freedelivery":
+                    order._discounts.append(FreeDeliveryPromotion())
+                elif d_type == "gift":
+                    gift_id = str(d_raw["gift_product_id"])
+                    gift_prod = new_warehouses["main"].find_by_id(gift_id)
+                    if gift_prod is None and gift_id in products_catalog:
+                        gp_dto = products_catalog[gift_id]
+                        gift_prod = Product(
+                            gp_dto.id,
+                            gp_dto.name,
+                            Price(gp_dto.price_kopecks),
+                            Quantity(1),
+                            Weight(int(d_raw.get("snapshot_weight", gp_dto.weight_grams))),
+                        )
+                    if gift_prod is not None:
+                        promo = GiftPromotion(gift_prod, quantity=int(d_raw.get("gift_quantity", 1)))
+                        if "snapshot_weight" in d_raw:
+                            promo._snapshot_unit_weight_grams = int(d_raw["snapshot_weight"])
+                        order._discounts.append(promo)
+
+            if o_dto.delivery_type is not None:
+                strategy = self._delivery_strategies.get(o_dto.delivery_type)
+                if strategy is not None:
+                    proxy = DeliveryProxy(strategy)
+                    order._delivery = proxy
+
+            order._status = OrderStatus(o_dto.status)
+            order._was_paid = o_dto.was_paid
+            order._paid_amount = (
+                Price(o_dto.paid_amount_kopecks) if o_dto.paid_amount_kopecks is not None else None
+            )
+            order._earned_cashback = Price(o_dto.earned_cashback_kopecks)
+
+            new_order_manager._orders[order.order_id] = order
+
+        self.warehouses = new_warehouses
+        self.order_manager = new_order_manager
+        self._reserved_by_order = {k: dict(v) for k, v in settings.reserved_by_order.items()}
+        self._shipped_orders = set(settings.shipped_orders)
+        ProductFactory.next_id = settings.next_product_id
+
+        self.notify_observers()
 
     # --- Вспомогательные методы ---
 
