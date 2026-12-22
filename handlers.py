@@ -9,7 +9,9 @@ from commands import (
     Command,
     ConfirmPaymentCommand,
     CreateOrderCommand,
+    LoadShopCommand,
     RemoveProductCommand,
+    SaveShopCommand,
     SetFormatCommand,
     SetLoggerCommand,
     SetPriceCommand,
@@ -218,7 +220,6 @@ class LoggingCommandHandler(CommandHandler):
     def _try_parse(self, tokens: list[str]) -> Command | None:
         first = tokens[0].lower()
 
-        # Вариант из примеров ТЗ: set_logger <console|file|null> [filepath]
         if first == "set_logger":
             if len(tokens) == 2:
                 return SetLoggerCommand(tokens[1])
@@ -226,13 +227,11 @@ class LoggingCommandHandler(CommandHandler):
                 return SetLoggerCommand(tokens[1], tokens[2])
             raise ValueError("Формат: set_logger <console|null> или set_logger file <filepath>")
 
-        # Вариант из примеров ТЗ: set_format <text|json|csv>
         if first == "set_format":
             if len(tokens) != 2:
                 raise ValueError("Формат: set_format <text|json|csv>")
             return SetFormatCommand(tokens[1])
 
-        # Вариант с пробелом: set logger ... / set format ...
         if len(tokens) >= 2:
             prefix = (first, tokens[1].lower())
             if prefix == ("set", "logger"):
@@ -249,13 +248,40 @@ class LoggingCommandHandler(CommandHandler):
         return None
 
 
+class SaveShopHandler(CommandHandler):
+    def _try_parse(self, tokens: list[str]) -> Command | None:
+        if tokens[0].lower() != "save":
+            return None
+        if len(tokens) != 2:
+            raise ValueError("Неверные аргументы 'save'. Формат: save <filename>")
+        return SaveShopCommand(tokens[1])
+
+
+class LoadShopHandler(CommandHandler):
+    def _try_parse(self, tokens: list[str]) -> Command | None:
+        if tokens[0].lower() != "load":
+            return None
+        if len(tokens) != 2:
+            raise ValueError("Неверные аргументы 'load'. Формат: load <filename>")
+        return LoadShopCommand(tokens[1])
+
+
 def build_command_chain() -> CommandHandler:
     product_handler = ProductCommandHandler()
     order_handler = OrderCommandHandler()
     info_handler = InfoCommandHandler()
     logging_handler = LoggingCommandHandler()
+    save_handler = SaveShopHandler()
+    load_handler = LoadShopHandler()
 
-    product_handler.set_next(order_handler).set_next(info_handler).set_next(logging_handler)
+    (
+        product_handler
+        .set_next(order_handler)
+        .set_next(info_handler)
+        .set_next(logging_handler)
+        .set_next(save_handler)
+        .set_next(load_handler)
+    )
     return product_handler
 
 
